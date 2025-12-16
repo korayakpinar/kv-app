@@ -1,3 +1,13 @@
-./benchmark/kvbench
-./kvstore
-./.cursor
+# Binaries
+kvstore
+benchmark/kvbench
+
+# Benchmark results
+benchmark/*.json
+benchmark/benchmark_results.json
+
+# IDE and debug files
+.cursor/
+
+# Badger database
+badger/
