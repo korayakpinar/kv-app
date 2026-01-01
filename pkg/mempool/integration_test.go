@@ -90,7 +90,7 @@ func BenchmarkRPCIntegration(b *testing.B) {
 	}
 	defer client.Close()
 
-	payload := make([]byte, 100) // 100 bytes payload
+	payload := make([]byte, 308) // 308 bytes payload
 
 	b.ResetTimer()
 	b.ReportAllocs()
