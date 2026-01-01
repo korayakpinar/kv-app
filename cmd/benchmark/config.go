@@ -25,6 +25,8 @@ type Config struct {
 	OutputFile    string        // JSON output file path
 	BroadcastMode BroadcastMode // Transaction broadcast mode
 	RateLimit     int           // Max transactions per second (0 = unlimited)
+	UseRPC        bool          // Use custom RPC client
+	RPCAddr       string        // Custom RPC server address
 }
 
 // DefaultConfig returns a Config with sensible defaults
@@ -53,6 +55,8 @@ func ParseFlags() (*Config, error) {
 	flag.StringVar(&cfg.OutputFile, "output", cfg.OutputFile, "JSON output file path")
 	flag.StringVar(&broadcastMode, "broadcast", string(cfg.BroadcastMode), "Broadcast mode: async, sync, or commit")
 	flag.IntVar(&cfg.RateLimit, "rate", cfg.RateLimit, "Max transactions per second (0 = unlimited)")
+	flag.BoolVar(&cfg.UseRPC, "rpc", false, "Use custom RPC client (replaces CometBFT HTTP)")
+	flag.StringVar(&cfg.RPCAddr, "rpc-addr", "127.0.0.1:8080", "Custom RPC server address (host:port)")
 
 	flag.Parse()
 

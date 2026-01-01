@@ -11,3 +11,5 @@ benchmark/benchmark_results.json
 
 # Badger database
 badger/
+
+build/

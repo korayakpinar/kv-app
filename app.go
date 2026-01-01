@@ -3,6 +3,11 @@ package main
 import (
 	"bytes"
 	"context"
+	"fmt"
+
+	"github.com/korayakpinar/kvstore/pkg/mempool"
+	"github.com/korayakpinar/kvstore/pkg/rpc"
+
 	"runtime"
 	"sync"
 
@@ -20,12 +25,30 @@ type parsedTx struct {
 type KVStoreApplication struct {
 	db           *badger.DB
 	onGoingBlock *badger.WriteBatch
+	mempool      *mempool.ShardedMempool
+	rpcServer    *rpc.Server
 }
 
 var _ abcitypes.Application = (*KVStoreApplication)(nil)
 
 func NewKVStoreApplication(db *badger.DB) *KVStoreApplication {
-	return &KVStoreApplication{db: db}
+	mp := mempool.NewShardedMempool()
+
+	// Start RPC Server
+	// TODO: Make address configurable
+	// Mempool implements RPCHandler, so we pass it directly!
+	srv := rpc.NewServer("tcp://0.0.0.0:8080", mp)
+	go func() {
+		if err := srv.Start(); err != nil {
+			panic(err)
+		}
+	}()
+
+	return &KVStoreApplication{
+		db:        db,
+		mempool:   mp,
+		rpcServer: srv,
+	}
 }
 
 func (app *KVStoreApplication) Info(_ context.Context, info *abcitypes.RequestInfo) (*abcitypes.ResponseInfo, error) {
@@ -67,7 +90,53 @@ func (app *KVStoreApplication) InitChain(_ context.Context, chain *abcitypes.Req
 }
 
 func (app *KVStoreApplication) PrepareProposal(_ context.Context, proposal *abcitypes.RequestPrepareProposal) (*abcitypes.ResponsePrepareProposal, error) {
-	return &abcitypes.ResponsePrepareProposal{Txs: proposal.Txs}, nil
+	// 1. Drain transactions from ShardedMempool
+	// Drain currently returns ALL transactions from the mempool.
+	drainedTxs := app.mempool.Drain(2000)
+
+	// 2. Select transactions that fit in the block
+	var totalBytes int64
+	var blockTxs [][]byte
+	var leftovers []*mempool.Transaction
+
+	maxBytes := proposal.MaxTxBytes
+	if maxBytes <= 0 {
+		maxBytes = 10 * 1024 * 1024 // Default 10MB if not specified
+	}
+
+	// Use 95% of MaxBytes to leave room for CometBFT overhead (headers, protobuf encoding)
+	effectiveMaxBytes := int64(float64(maxBytes) * 0.95)
+
+	for _, tx := range drainedTxs {
+		txLen := int64(len(tx.Payload))
+		// Use strictly safer limit
+		if totalBytes+txLen > effectiveMaxBytes {
+			leftovers = append(leftovers, tx)
+			continue
+		}
+
+		blockTxs = append(blockTxs, tx.Payload)
+		totalBytes += txLen
+	}
+
+	// 3. Re-inject leftovers back to mempool
+	// These transactions were drained but didn't fit in the block.
+	droppedCount := 0
+	if len(leftovers) > 0 {
+		for _, tx := range leftovers {
+			if err := app.mempool.Push(tx); err != nil {
+				droppedCount++
+			}
+		}
+	}
+
+	// DEBUG LOGGING
+	if len(drainedTxs) > 0 {
+		fmt.Printf("📦 PrepareProposal: Drained=%d | MaxBytes=%d | Included=%d | ReInjected=%d | Dropped=%d\n",
+			len(drainedTxs), maxBytes, len(blockTxs), len(leftovers)-droppedCount, droppedCount)
+	}
+
+	return &abcitypes.ResponsePrepareProposal{Txs: blockTxs}, nil
 }
 
 func (app *KVStoreApplication) ProcessProposal(_ context.Context, proposal *abcitypes.RequestProcessProposal) (*abcitypes.ResponseProcessProposal, error) {

@@ -8,6 +8,8 @@ import (
 	"net/url"
 	"sync"
 	"time"
+
+	customrpc "github.com/korayakpinar/kvstore/pkg/rpc"
 )
 
 // BroadcastResponse represents the RPC response for broadcast endpoints
@@ -26,10 +28,11 @@ type BroadcastResponse struct {
 
 // Worker represents a single benchmark worker that sends transactions
 type Worker struct {
-	id       int
-	client   *http.Client
-	endpoint string
-	metrics  *Metrics
+	id        int
+	client    *http.Client
+	rpcClient *customrpc.Client // Custom RPC client (optional)
+	endpoint  string
+	metrics   *Metrics
 }
 
 // WorkerPool manages a pool of workers for parallel transaction sending
@@ -57,14 +60,27 @@ func NewWorkerPool(config *Config, metrics *Metrics) *WorkerPool {
 		pool.rateLimiter = time.Tick(interval)
 	}
 
+	// Create shared RPC client if enabled
+	var rpcClient *customrpc.Client
+	if config.UseRPC {
+		var err error
+		// Use pool size = workers count to support full concurrency
+		rpcClient, err = customrpc.NewClient(config.RPCAddr, config.Workers)
+		if err != nil {
+			panic(fmt.Sprintf("Failed to connect to RPC server: %v", err))
+		}
+		fmt.Printf("🔌 Connected to Custom RPC at %s\n", config.RPCAddr)
+	}
+
 	// Create workers with individual HTTP clients for connection pooling
 	for i := 0; i < config.Workers; i++ {
-		pool.workers[i] = &Worker{
-			id:       i,
-			endpoint: config.BroadcastURL(),
-			metrics:  metrics,
+		w := &Worker{
+			id:        i,
+			endpoint:  config.BroadcastURL(),
+			metrics:   metrics,
+			rpcClient: rpcClient, // Shared RPC client (thread-safe)
 			client: &http.Client{
-				Timeout: 60 * time.Second, // Increased for commit mode
+				Timeout: 60 * time.Second,
 				Transport: &http.Transport{
 					MaxIdleConns:        200,
 					MaxIdleConnsPerHost: 200,
@@ -73,6 +89,7 @@ func NewWorkerPool(config *Config, metrics *Metrics) *WorkerPool {
 				},
 			},
 		}
+		pool.workers[i] = w
 	}
 
 	return pool
@@ -114,6 +131,34 @@ func (w *Worker) Run(txChan <-chan Transaction) {
 func (w *Worker) sendTransaction(tx Transaction) {
 	start := time.Now()
 
+	// 1. RPC Path
+	if w.rpcClient != nil {
+		// CommandID 0x01 = Push Transaction
+		// Payload is raw bytes of "Key=Value"
+		payload := []byte(tx.TxPayload())
+
+		resp, err := w.rpcClient.Send(0x01, payload)
+		latency := time.Since(start)
+
+		if err != nil {
+			w.metrics.RecordFailure()
+			return
+		}
+
+		// Check for application level error if response is empty/nil?
+		// Our current protocol returns []byte{0x01} for success.
+		if len(resp) == 0 {
+			// Could be failure
+			w.metrics.RecordFailure()
+			return
+		}
+
+		w.metrics.RecordSuccess()
+		w.metrics.RecordLatency(latency)
+		return
+	}
+
+	// 2. HTTP Path (Legacy)
 	// URL encode the transaction payload
 	payload := url.QueryEscape(fmt.Sprintf(`"%s"`, tx.TxPayload()))
 	reqURL := fmt.Sprintf("%s?tx=%s", w.endpoint, payload)
