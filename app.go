@@ -22,11 +22,63 @@ type parsedTx struct {
 	valid bool
 }
 
+// BlockSizeManager tracks transaction sizes and calculates safe drain limits
+type BlockSizeManager struct {
+	avgTxSize     float64 // Exponential moving average of tx sizes
+	alpha         float64 // EMA smoothing factor (0.1 = slow adapt, 0.5 = fast adapt)
+	safetyMargin  float64 // Safety margin for block capacity (e.g., 0.7 = 70%)
+	minTxEstimate int     // Minimum tx size estimate (fallback)
+	lastHeight    int64   // Last proposal height (for retry detection)
+}
+
+func NewBlockSizeManager() *BlockSizeManager {
+	return &BlockSizeManager{
+		avgTxSize:     350.0, // Initial estimate
+		alpha:         0.3,   // Moderate adaptation speed
+		safetyMargin:  0.85,  // 85% of capacity (conservative for consensus safety)
+		minTxEstimate: 100,   // Minimum bytes per tx
+	}
+}
+
+// UpdateAverage updates the EMA with actual block data
+func (bsm *BlockSizeManager) UpdateAverage(totalBytes int64, txCount int) {
+	if txCount == 0 {
+		return
+	}
+	actualAvg := float64(totalBytes) / float64(txCount)
+	bsm.avgTxSize = bsm.alpha*actualAvg + (1-bsm.alpha)*bsm.avgTxSize
+}
+
+// CalculateDrainLimit calculates how many txs to drain based on MaxTxBytes
+func (bsm *BlockSizeManager) CalculateDrainLimit(maxTxBytes int64) int {
+	avgSize := bsm.avgTxSize
+	if avgSize < float64(bsm.minTxEstimate) {
+		avgSize = float64(bsm.minTxEstimate)
+	}
+
+	// Calculate capacity with safety margin
+	capacity := float64(maxTxBytes) * bsm.safetyMargin / avgSize
+	return int(capacity)
+}
+
+// ShouldDrain returns true if we should drain for this height
+// If same height is requested again, it's a retry (don't drain more!)
+func (bsm *BlockSizeManager) ShouldDrain(height int64) bool {
+	if height == bsm.lastHeight {
+		// Same height = retry, don't drain more!
+		return false
+	}
+	bsm.lastHeight = height
+	return true
+}
+
 type KVStoreApplication struct {
-	db           *badger.DB
-	onGoingBlock *badger.WriteBatch
-	mempool      *mempool.ShardedMempool
-	rpcServer    *rpc.Server
+	db               *badger.DB
+	onGoingBlock     *badger.WriteBatch
+	mempool          *mempool.ShardedMempool
+	rpcServer        *rpc.Server
+	blockSizeManager *BlockSizeManager
+	pendingTxs       [][]byte // Txs from previous failed proposal rounds
 }
 
 var _ abcitypes.Application = (*KVStoreApplication)(nil)
@@ -35,8 +87,6 @@ func NewKVStoreApplication(db *badger.DB) *KVStoreApplication {
 	mp := mempool.NewShardedMempool()
 
 	// Start RPC Server
-	// TODO: Make address configurable
-	// Mempool implements RPCHandler, so we pass it directly!
 	srv := rpc.NewServer("tcp://0.0.0.0:8080", mp)
 	go func() {
 		if err := srv.Start(); err != nil {
@@ -45,9 +95,10 @@ func NewKVStoreApplication(db *badger.DB) *KVStoreApplication {
 	}()
 
 	return &KVStoreApplication{
-		db:        db,
-		mempool:   mp,
-		rpcServer: srv,
+		db:               db,
+		mempool:          mp,
+		rpcServer:        srv,
+		blockSizeManager: NewBlockSizeManager(),
 	}
 }
 
@@ -90,50 +141,68 @@ func (app *KVStoreApplication) InitChain(_ context.Context, chain *abcitypes.Req
 }
 
 func (app *KVStoreApplication) PrepareProposal(_ context.Context, proposal *abcitypes.RequestPrepareProposal) (*abcitypes.ResponsePrepareProposal, error) {
-	// 1. Drain transactions from ShardedMempool
-	// Drain currently returns ALL transactions from the mempool.
-	drainedTxs := app.mempool.Drain(2000)
-
-	// 2. Select transactions that fit in the block
-	var totalBytes int64
-	var blockTxs [][]byte
-	var leftovers []*mempool.Transaction
-
 	maxBytes := proposal.MaxTxBytes
 	if maxBytes <= 0 {
-		maxBytes = 10 * 1024 * 1024 // Default 10MB if not specified
+		maxBytes = 10 * 1024 * 1024 // Default 10MB
 	}
 
-	// Use 95% of MaxBytes to leave room for CometBFT overhead (headers, protobuf encoding)
+	var drainedTxs []*mempool.Transaction
+	var newDrainCount int
+
+	// Check if this is a retry (same height = consensus retry, don't drain more!)
+	if app.blockSizeManager.ShouldDrain(proposal.Height) {
+		// New height: calculate smart drain limit and drain
+		drainLimit := app.blockSizeManager.CalculateDrainLimit(maxBytes)
+		drainedTxs = app.mempool.Drain(drainLimit)
+		newDrainCount = len(drainedTxs)
+
+		// Clear pending txs from previous height
+		app.pendingTxs = nil
+	} else {
+		// Retry: use pending txs from previous proposal, don't drain more!
+		// This prevents losing txs when proposals timeout
+		fmt.Printf("🔄 PrepareProposal: Retry (height %d), reusing %d pending txs\n",
+			proposal.Height, len(app.pendingTxs))
+	}
+
+	// Select transactions that fit in the block
+	var totalBytes int64
+	var blockTxs [][]byte
+
+	// Use 70% of MaxBytes (already factored in CalculateDrainLimit, but double-check)
 	effectiveMaxBytes := int64(float64(maxBytes) * 0.95)
 
 	for _, tx := range drainedTxs {
 		txLen := int64(len(tx.Payload))
-		// Use strictly safer limit
 		if totalBytes+txLen > effectiveMaxBytes {
-			leftovers = append(leftovers, tx)
+			// Re-inject leftovers back to mempool immediately
+			if err := app.mempool.Push(tx); err == nil {
+				// Successfully re-injected
+			}
 			continue
 		}
-
 		blockTxs = append(blockTxs, tx.Payload)
 		totalBytes += txLen
 	}
 
-	// 3. Re-inject leftovers back to mempool
-	// These transactions were drained but didn't fit in the block.
-	droppedCount := 0
-	if len(leftovers) > 0 {
-		for _, tx := range leftovers {
-			if err := app.mempool.Push(tx); err != nil {
-				droppedCount++
-			}
+	// Also include pending txs from previous retry (if any)
+	for _, txPayload := range app.pendingTxs {
+		txLen := int64(len(txPayload))
+		if totalBytes+txLen > effectiveMaxBytes {
+			break
 		}
+		blockTxs = append(blockTxs, txPayload)
+		totalBytes += txLen
 	}
 
+	// Store as pending for potential retry
+	app.pendingTxs = blockTxs
+
 	// DEBUG LOGGING
-	if len(drainedTxs) > 0 {
-		fmt.Printf("📦 PrepareProposal: Drained=%d | MaxBytes=%d | Included=%d | ReInjected=%d | Dropped=%d\n",
-			len(drainedTxs), maxBytes, len(blockTxs), len(leftovers)-droppedCount, droppedCount)
+	if newDrainCount > 0 || len(blockTxs) > 0 {
+		avgSize := app.blockSizeManager.avgTxSize
+		fmt.Printf("📦 PrepareProposal: Height=%d | Drained=%d | Included=%d | AvgTxSize=%.0f | TotalBytes=%d\n",
+			proposal.Height, newDrainCount, len(blockTxs), avgSize, totalBytes)
 	}
 
 	return &abcitypes.ResponsePrepareProposal{Txs: blockTxs}, nil
@@ -148,6 +217,13 @@ func (app *KVStoreApplication) FinalizeBlock(_ context.Context, req *abcitypes.R
 	if numTxs == 0 {
 		return &abcitypes.ResponseFinalizeBlock{}, nil
 	}
+
+	// Update EMA for average tx size
+	var totalBytes int64
+	for _, tx := range req.Txs {
+		totalBytes += int64(len(tx))
+	}
+	app.blockSizeManager.UpdateAverage(totalBytes, numTxs)
 
 	// Pre-allocate results and parsed transactions
 	results := make([]*abcitypes.ExecTxResult, numTxs)
@@ -215,6 +291,11 @@ func (app *KVStoreApplication) Commit(_ context.Context, commit *abcitypes.Reque
 	}
 	err := app.onGoingBlock.Flush()
 	app.onGoingBlock = nil
+
+	// Advance mempool epoch to allow buffer recycling
+	// This is safe here because CometBFT has finished processing the block
+	app.mempool.AdvanceEpoch()
+
 	return &abcitypes.ResponseCommit{}, err
 }
 

@@ -116,7 +116,8 @@ func TestMempool_Backpressure(t *testing.T) {
 	// targetShardID := uint64(0)
 
 	// Push MaxActiveBufferCap txs
-	for i := 0; i < MaxActiveBufferCap; i++ {
+	maxCap := mp.Config().MaxActiveBufferCap
+	for i := 0; i < maxCap; i++ {
 		// ID = i * 64 maps to Shard 0
 		id := uint64(i) * 64
 		err := mp.Push(&Transaction{ID: id, Payload: []byte("fill")})
@@ -133,12 +134,6 @@ func TestMempool_RPC_Backpressure(t *testing.T) {
 	mp := NewShardedMempool()
 
 	port, _ := getFreePort()
-	// Server needs "tcp://...", Client needs "host:port" for net.Dial?
-	// Actually NewServer takes "tcp://..." for gnet.
-	// NewClient takes "host:port" usually, or handled by net.Dial.
-	// The error "too many colons" suggests we passed "tcp://..." to net.Dial which expects "host:port" or "[ipv6]:port".
-	// Let's strip scheme for client.
-
 	serverAddr := fmt.Sprintf("tcp://127.0.0.1:%d", port)
 	clientAddr := fmt.Sprintf("127.0.0.1:%d", port)
 
@@ -152,20 +147,20 @@ func TestMempool_RPC_Backpressure(t *testing.T) {
 	}
 	defer client.Close()
 
-	// 1. Fill Shard 0
-	for i := 0; i < MaxActiveBufferCap; i++ {
-		id := uint64(i) * 64
-		_ = mp.Push(&Transaction{ID: id, Payload: []byte("fill")})
+	// Fill ALL shards to trigger backpressure
+	// Server uses atomic counter, so we need to fill every shard
+	cfg := mp.Config()
+	totalCapacity := cfg.ShardCount * cfg.MaxActiveBufferCap
+
+	for i := 0; i < totalCapacity; i++ {
+		// Use sequential IDs to fill all shards evenly
+		_ = mp.Push(&Transaction{ID: uint64(i), Payload: []byte("fill")})
 	}
 
-	// 2. Send RPC Request that maps to Shard 0 (ID=0)
-	// We expect NIL response because Server sends CommandID=0xFFFF which Client returns as nil body ?
-	// Actually Client returns (packet[HeaderSize:], nil).
-	// If Header.BodyLen is 0, it returns nil slice or empty slice.
-	// Server logic: if error, respPayload is nil, bodyLen=0.
-
+	// Now the mempool is completely full
+	// RPC request should fail (empty response)
 	resp, err := client.Send(0x01, []byte("overflow data"))
 
 	assert.NoError(t, err)
-	assert.Len(t, resp, 0) // Should be empty
+	assert.Len(t, resp, 0) // Should be empty (error response)
 }
